@@ -12,7 +12,9 @@ on ancestors. This subset does not express recursive Matroska chapters, scalar
 value types, minimum/maximum occurrence counts, ordering, defaults or CRC checks.
 The application must enforce those semantics before claiming document validity.
 Global entries apply at root and inside every master; restricted globals such
-as CRC-32 require additional application validation.
+as CRC-32 require additional application validation. The internal Matroska
+demux reader enables the bounded checksum checks described in
+[Demuxing](demuxing.md); the public schema-only Reader does not interpret them.
 
 `Reader::poll` emits `Start`, `Data` and `End` for each interpreted leaf, and
 `Start` and `End` for masters and opaque skipped elements. Data occupies the

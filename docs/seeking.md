@@ -48,11 +48,12 @@ or self-references cannot create recursive work. These semantics follow
 CueTime and CueTrackPositions can occur in either order. Duplicate singleton
 fields, missing required fields, zero track/block numbers, invalid integer
 widths, unknown-sized index elements and child overruns are errors. Void is
-permitted. CRC verification, CueReference/extensions and selected nonzero
-CueCodecState are explicitly unsupported. CueDuration and nonzero CueBlockNumber
+permitted. CueReference/extensions and selected nonzero CueCodecState are
+explicitly unsupported. CueDuration and nonzero CueBlockNumber
 are syntactically checked hints, never used to position the reader; their values
 are not claimed to be independently verified. Sequential `Demuxer<Read>` still
-skips finite Cues/SeekHead opaquely and has no index-validation guarantee.
+treats finite Cues/SeekHead as opaque payloads, verifies a leading CRC-32 if
+present, and has no nested index-validation guarantee.
 
 ## Seeking and packet ownership
 
@@ -85,7 +86,8 @@ skipped prefix. `starts_before_preroll_target` is an exact timestamp comparison,
 not evidence that decoder state or the required audio history is available. A
 request near the beginning may have insufficient preceding history. The caller
 must initialize/reset its decoder, process preroll and interpret all trim data.
-No packet bytes or padding are consumed by seeking itself.
+Seeking does not publish or advance the packet cursor. CRC verification may
+read packet payloads and padding as raw covered bytes (see below).
 
 After a successful seek, call `poll(&cancel)` through `SeekEvent::End`. Packets
 borrow the reader until its next mutable call, just as in sequential demuxing.
@@ -96,6 +98,40 @@ file or requested-time-interval completeness. Nonmonotonic timestamps and packet
 before the skipped boundary may affect time queries; no chronological interval
 coverage is inferred from a physical suffix. Producer completeness for unknown
 sizes and decoder readiness remain uncertain.
+
+## CRC-32 coverage
+
+Positional preparation verifies a leading CRC-32 in finite Cues, CuePoint,
+CueTrackPositions, SeekHead and Seek masters. The checksum is IEEE CRC-32,
+stored as four little-endian bytes, and covers the raw remaining parent payload
+(including nested headers and checksums, but excluding its own element).
+Verification uses the existing bounded index buffer and charges the checksum
+as a parsed index element. Each supported parsed master is checked separately;
+malformed length, a late or duplicate CRC, or a mismatch is rejected.
+
+Before a directed cue seek commits, the selected finite Cluster and scanned
+BlockGroups likewise verify their leading CRCs, if present. This requires
+reading the covered raw payload in bounded 8 KiB chunks, in addition to the
+existing semantic prefix checks. Provider calls and bytes count towards the
+same seek operation's `ReadLimits`, including repeated reads; a checksum
+scope larger than the available allowance causes a work refusal, not an
+unbounded successful seek or a partial commit. Cancellation and `NeedRange`
+can interrupt this work, leaving the previous committed packet position
+unchanged. A retry may read the checksum scope from the beginning. Corrupt
+CRCs latch failure.
+
+A Segment CRC is unsupported for positional seeking because a partial suffix
+cannot establish whole-Segment integrity. A CRC encountered in an unknown-size
+Cluster or during fallback scanning is also unsupported. Fallback prefix scans
+can stop before later children, so a late CRC beyond the scanned prefix may
+only be rejected during subsequent sequential packet reading. This is not a
+promise that every CRC-bearing Cluster will be detected before fallback commit.
+
+Verification applies only to the stated scopes. Opaque descendants are not
+recursively validated: an enclosing CRC covers their raw bytes but does not
+establish their own CRC or semantic validity. Non-selected Clusters skipped
+by the boundary walk are not checksummed. A successful seek and suffix End
+never establish integrity or completeness of the full file.
 
 ## Limits, cancellation and errors
 

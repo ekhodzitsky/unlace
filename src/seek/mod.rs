@@ -2,6 +2,15 @@
 //!
 //! Seeking attests element boundaries and selected-track access points, not
 //! decoder state or the validity/completeness of skipped media.
+//!
+//! A leading CRC-32 in a parsed index master is verified in its bounded
+//! index buffer. A directed cue seek verifies a leading CRC-32 in the
+//! selected finite Cluster and inspected BlockGroups before committing the
+//! access point. Those reads are charged to the seek operation's existing
+//! read limits; checksums that cannot be checked within the allowance refuse
+//! the seek. An encountered CRC-32 during fallback scanning, a Segment
+//! checksum, and CRC-32 in unknown-size Clusters remain unsupported for
+//! positioning. Verification does not attest skipped media.
 mod index;
 mod prepared;
 pub use prepared::{PreparedSource, SeekSession};

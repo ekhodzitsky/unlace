@@ -12,6 +12,134 @@ use std::{
 };
 
 const STACK_CAPACITY: usize = 64;
+const CRC_ID: u32 = 0xbf;
+
+const fn crc32_table() -> [u32; 256] {
+    let mut table = [0; 256];
+    let mut index = 0;
+    while index < table.len() {
+        let mut state = index as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            state = (state >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(state & 1));
+            bit += 1;
+        }
+        table[index] = state;
+        index += 1;
+    }
+    table
+}
+
+const CRC32_TABLE: [u32; 256] = crc32_table();
+
+// IEEE CRC-32, RFC 8794 section 11.3.1. Start with all ones,
+// complement at comparison, and decode the stored value little-endian.
+pub(crate) fn crc32_update(mut state: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        state = (state >> 8) ^ CRC32_TABLE[((state ^ u32::from(byte)) & 0xff) as usize];
+    }
+    state
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Crc {
+    expected: u32,
+    state: u32,
+}
+impl Crc {
+    fn new(expected: [u8; 4]) -> Self {
+        Self {
+            expected: u32::from_le_bytes(expected),
+            state: u32::MAX,
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.state = crc32_update(self.state, bytes);
+    }
+
+    fn verify(self) -> Result<(), StreamError> {
+        if !self.state != self.expected {
+            return Err(StreamError::Invalid("CRC-32 mismatch"));
+        }
+        Ok(())
+    }
+}
+
+// Only selected known finite opaque masters in the Matroska demux schema
+// use this check. Descendants stay opaque; only a leading CRC is validated.
+#[derive(Clone, Copy, Debug)]
+enum OpaqueCrc {
+    None,
+    Probe { prefix: [u8; 13], len: usize },
+    Active(Crc),
+}
+
+impl OpaqueCrc {
+    fn consume(&mut self, mut bytes: &[u8], limits: Limits) -> Result<(), StreamError> {
+        loop {
+            match self {
+                Self::None => return Ok(()),
+                Self::Active(crc) => {
+                    crc.update(bytes);
+                    return Ok(());
+                }
+                Self::Probe { prefix, len } => {
+                    let Some((&byte, rest)) = bytes.split_first() else {
+                        return Ok(());
+                    };
+                    bytes = rest;
+                    if *len == 0 && u32::from(byte) != CRC_ID {
+                        *self = Self::None;
+                        return Ok(());
+                    }
+                    *prefix
+                        .get_mut(*len)
+                        .ok_or(StreamError::Invalid("CRC-32 prefix"))? = byte;
+                    *len += 1;
+                    if *len <= 1 {
+                        continue;
+                    }
+                    let width = match parse_size(&prefix[1..*len]).map_err(StreamError::Integer)? {
+                        Parsed::NeedMore { total } => {
+                            if total > usize::from(limits.max_size_width) {
+                                return Err(StreamError::Limit("size width"));
+                            }
+                            continue;
+                        }
+                        Parsed::Complete {
+                            value: ElementSize::Known(4),
+                            consumed,
+                        } => consumed,
+                        Parsed::Complete { .. } => {
+                            return Err(StreamError::Invalid("CRC-32 requires four bytes"));
+                        }
+                    };
+                    if limits.max_metadata_size < 4 {
+                        return Err(StreamError::Limit("metadata size"));
+                    }
+                    let start = 1 + width;
+                    if *len == start + 4 {
+                        let stored: [u8; 4] = prefix[start..*len]
+                            .try_into()
+                            .map_err(|_| StreamError::Invalid("CRC-32 prefix"))?;
+                        *self = Self::Active(Crc::new(stored));
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Result<(), StreamError> {
+        match self {
+            Self::Active(crc) => crc.verify(),
+            Self::Probe { len: 0, .. } | Self::None => Ok(()),
+            Self::Probe { .. } => Err(StreamError::Invalid(
+                "truncated CRC-32 element in opaque master",
+            )),
+        }
+    }
+}
 
 /// Where an element may occur in this nonrecursive schema subset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,12 +384,16 @@ struct Frame {
     header: Header,
     // Nearest finite boundary, inherited by unknown-sized masters.
     end: Option<u64>,
+    crc: Option<Crc>,
+    crc_allowed: bool,
 }
 #[derive(Clone, Copy, Debug)]
 struct Leaf {
     header: Header,
     remaining: u64,
     skip: bool,
+    crc_bytes: Option<[u8; 4]>,
+    opaque_crc: OpaqueCrc,
 }
 
 /// A bounded event reader owning its source and all continuation state.
@@ -284,6 +416,8 @@ pub struct Reader<'a, R> {
     offset: u64,
     eof: bool,
     failed: bool,
+    verify_crc: bool,
+    active_crc_count: usize,
 }
 
 impl<'a, R: Read> Reader<'a, R> {
@@ -310,7 +444,31 @@ impl<'a, R: Read> Reader<'a, R> {
             offset: 0,
             eof: false,
             failed: false,
+            verify_crc: false,
+            active_crc_count: 0,
         })
+    }
+
+    // CRC semantics belong to the internal Matroska demux schema;
+    // the public schema-only structural Reader remains unchanged.
+    pub(crate) fn with_crc_verification(mut self) -> Self {
+        self.verify_crc = true;
+        self
+    }
+
+    pub(crate) fn has_segment_crc(&self) -> bool {
+        // The only master remaining open at metadata completion is Segment.
+        self.stack[0].is_some_and(|frame| frame.crc.is_some())
+    }
+
+    fn update_active_crc(&mut self, bytes: &[u8]) {
+        if self.active_crc_count != 0 {
+            for frame in self.stack[..self.depth].iter_mut().flatten() {
+                if let Some(crc) = &mut frame.crc {
+                    crc.update(bytes);
+                }
+            }
+        }
     }
 
     /// Bytes consumed, including any lookahead header retained for the next event.
@@ -340,10 +498,18 @@ impl<'a, R: Read> Reader<'a, R> {
         if offset < parent.data_offset || end.is_some_and(|end| offset >= end) {
             return Err(StreamError::Invalid("restart outside parent"));
         }
+        if self.has_segment_crc() {
+            return Err(StreamError::Invalid(
+                "cannot restart an active parent CRC-32",
+            ));
+        }
         self.stack.fill(None);
+        self.active_crc_count = 0;
         self.stack[0] = Some(Frame {
             header: parent,
             end,
+            crc: None,
+            crc_allowed: false,
         });
         self.depth = 1;
         self.leaf = None;
@@ -404,6 +570,10 @@ impl<'a, R: Read> Reader<'a, R> {
         let frame = self
             .top()
             .ok_or(StreamError::Invalid("empty master stack"))?;
+        if let Some(crc) = frame.crc {
+            crc.verify()?;
+            self.active_crc_count -= 1;
+        }
         self.depth -= 1;
         self.stack[self.depth] = None;
         Ok(Event::End {
@@ -418,6 +588,16 @@ impl<'a, R: Read> Reader<'a, R> {
         loop {
             if let Some(mut leaf) = self.leaf {
                 if leaf.remaining == 0 {
+                    leaf.opaque_crc.finish()?;
+                    if let Some(stored) = leaf.crc_bytes {
+                        let parent = self
+                            .depth
+                            .checked_sub(1)
+                            .and_then(|index| self.stack[index].as_mut())
+                            .ok_or(StreamError::Invalid("CRC-32 without parent"))?;
+                        parent.crc = Some(Crc::new(stored));
+                        self.active_crc_count += 1;
+                    }
                     self.leaf = None;
                     return Ok(Event::End {
                         header: leaf.header,
@@ -429,6 +609,12 @@ impl<'a, R: Read> Reader<'a, R> {
                     .min(usize::try_from(leaf.remaining).unwrap_or(usize::MAX));
                 match self.read(&mut buffer[..count], &mut calls, &mut bytes)? {
                     ReadState::Bytes(len) => {
+                        self.update_active_crc(&buffer[..len]);
+                        if let Some(stored) = &mut leaf.crc_bytes {
+                            let start = (4 - leaf.remaining) as usize;
+                            stored[start..start + len].copy_from_slice(&buffer[..len]);
+                        }
+                        leaf.opaque_crc.consume(&buffer[..len], self.limits)?;
                         leaf.remaining -= len as u64;
                         self.leaf = Some(leaf);
                         if !leaf.skip {
@@ -547,6 +733,33 @@ impl<'a, R: Read> Reader<'a, R> {
             }) {
                 return Err(StreamError::Invalid("element exceeds parent boundary"));
             }
+            let is_crc = self.verify_crc && header.id.value() == CRC_ID;
+            if is_crc {
+                let parent = self
+                    .top()
+                    .ok_or(StreamError::Invalid("CRC-32 without parent"))?;
+                if !parent.crc_allowed || parent.header.size == ElementSize::Unknown {
+                    return Err(StreamError::Invalid(
+                        "CRC-32 requires finite complete parent",
+                    ));
+                }
+                if header.offset != parent.header.data_offset || parent.crc.is_some() {
+                    return Err(StreamError::Invalid("CRC-32 must be first child"));
+                }
+                if header.size != ElementSize::Known(4) {
+                    return Err(StreamError::Invalid("CRC-32 requires four bytes"));
+                }
+            }
+            // A pending header can have closed unknown-size masters first.
+            // Hash its original encoded bytes once, only at admission, before
+            // adding a new child frame. The immediate CRC parent is not active
+            // until its CRC leaf ends, so only ancestors include that leaf.
+            if self.active_crc_count != 0 {
+                let width = usize::try_from(header.data_offset - header.offset)
+                    .map_err(|_| StreamError::Invalid("CRC-32 header width"))?;
+                let raw = self.header_bytes;
+                self.update_active_crc(&raw[..width]);
+            }
             match spec.kind {
                 Kind::Master { .. } => {
                     if self.depth == self.limits.max_depth {
@@ -555,6 +768,8 @@ impl<'a, R: Read> Reader<'a, R> {
                     self.stack[self.depth] = Some(Frame {
                         header,
                         end: end.or(parent_end),
+                        crc: None,
+                        crc_allowed: true,
                     });
                     self.depth += 1;
                 }
@@ -574,6 +789,18 @@ impl<'a, R: Read> Reader<'a, R> {
                         header,
                         remaining: size,
                         skip: kind == Kind::Skip,
+                        crc_bytes: is_crc.then_some([0; 4]),
+                        opaque_crc: if self.verify_crc
+                            && kind == Kind::Skip
+                            && matches!(header.id.value(), 0x114d9b74 | 0x1c53bb6b | 0x1254c367)
+                        {
+                            OpaqueCrc::Probe {
+                                prefix: [0; 13],
+                                len: 0,
+                            }
+                        } else {
+                            OpaqueCrc::None
+                        },
                     });
                 }
             }

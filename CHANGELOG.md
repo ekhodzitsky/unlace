@@ -4,6 +4,13 @@ Source milestones use SemVer. Entries do not imply a published crate or binary.
 
 ## Unreleased
 
+- Verify leading IEEE CRC-32 checksums in supported finite sequential masters
+  and leading checksums of supported opaque masters without decoding their
+  descendants. Verify bounded parsed seek indexes and directed finite Cluster
+  and BlockGroup checksum scopes before committing a position. Preserve
+  explicit unsupported scopes, provisional sequential output, cancellation,
+  range retries and read budgets; no full-file integrity guarantee is added.
+
 ## 0.2.4 crates.io distribution - 2026-11-04
 
 - Publish the owner-authorized first experimental crates.io package of the

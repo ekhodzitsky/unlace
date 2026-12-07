@@ -480,7 +480,9 @@ fn unsupported_transformations_encryption_codec_state_and_crc_are_explicit() {
     );
     assert!(matches!(
         drain(&mut reader(&data)),
-        Err(DemuxError::Unsupported("CRC-32 verification"))
+        Err(DemuxError::Stream(StreamError::Invalid(
+            "CRC-32 must be first child"
+        )))
     ));
     let data = document(
         &track(1, true, &element(0x23314f, &2f64.to_be_bytes())),
@@ -1455,5 +1457,231 @@ fn large_laces_empty_frames_and_unselected_blocks_remain_distinct_across_pauses(
                 Demuxer::new(input, AudioSelection::First, DemuxLimits::default()).unwrap();
             assert_eq!(drain(&mut demux).unwrap(), expected);
         }
+    }
+}
+
+// Independent bit-at-a-time IEEE CRC-32 oracle for synthetic encoded fixtures.
+fn crc_master(id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut state = u32::MAX;
+    for &byte in payload {
+        state ^= u32::from(byte);
+        for _ in 0..8 {
+            if state & 1 != 0 {
+                state = (state >> 1) ^ 0xedb88320;
+            } else {
+                state >>= 1;
+            }
+        }
+    }
+    let mut data = element(0xbf, &(!state).to_le_bytes());
+    data.extend_from_slice(payload);
+    element(id, &data)
+}
+
+#[test]
+fn sequential_crc_verifies_nested_masters_and_skipped_bytes() {
+    let mut info_payload = number(0x2ad7b1, 1_000_000);
+    info_payload.extend(element(0x4d80, b"mux"));
+    info_payload.extend(element(0x5741, b"writer"));
+    info_payload.extend(element(0x7ba9, b"opaque title"));
+    let tracks = track(1, true, &[]);
+    let mut group = element(0xa1, &block(1, 0, 0, &[1, 2]));
+    group.extend(element(0xec, &[0xff, 0x00, 0xbf]));
+    let mut cluster = number(0xe7, 0);
+    cluster.extend(crc_master(0xa0, &group));
+    let mut segment = crc_master(INFO, &info_payload);
+    segment.extend(crc_master(TRACKS, &tracks));
+    segment.extend(crc_master(CLUSTER, &cluster));
+    let mut data = header(&[]);
+    data.extend(crc_master(SEGMENT, &segment));
+    let (packets, completion) = drain(&mut reader(&data)).unwrap();
+    assert_eq!(completion, Completion::FiniteSegment);
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].data, [1, 2]);
+}
+
+#[test]
+fn crc_rejects_mismatch_before_metadata_and_group_completion() {
+    let mut info_payload = element(0x4d80, b"mux");
+    info_payload.extend(element(0x5741, b"writer"));
+    let mut bad_info = crc_master(INFO, &info_payload);
+    *bad_info.last_mut().unwrap() ^= 1;
+    let mut segment = bad_info;
+    segment.extend(element(TRACKS, &track(1, true, &[])));
+    let mut data = header(&[]);
+    data.extend(element(SEGMENT, &segment));
+    let mut demux = reader(&data);
+    assert!(matches!(
+        drain(&mut demux),
+        Err(DemuxError::Stream(StreamError::Invalid("CRC-32 mismatch")))
+    ));
+    assert!(demux.info().is_none());
+    assert!(matches!(demux.poll(), Err(DemuxError::Failed)));
+
+    let mut group = crc_master(0xa0, &element(0xa1, &block(1, 0, 0, &[1, 2])));
+    *group.last_mut().unwrap() ^= 1;
+    let mut cluster = number(0xe7, 0);
+    cluster.extend(group);
+    let data = document(
+        &track(1, true, &[]),
+        &element(CLUSTER, &cluster),
+        &[],
+        &[],
+        false,
+    );
+    let mut demux = reader(&data);
+    loop {
+        match demux.poll() {
+            Ok(DemuxEvent::Packet(_)) => panic!("unverified BlockGroup emitted a packet"),
+            Ok(DemuxEvent::End(_)) => panic!("corrupt BlockGroup ended successfully"),
+            Err(DemuxError::Stream(StreamError::Invalid("CRC-32 mismatch"))) => break,
+            Err(error) => panic!("{error}"),
+            _ => (),
+        }
+    }
+}
+
+#[test]
+fn cluster_crc_failure_does_not_confirm_completion() {
+    let mut cluster = number(0xe7, 0);
+    cluster.extend(element(0xa3, &block(1, 0, 0x80, &[1, 2])));
+    let mut encoded = crc_master(CLUSTER, &cluster);
+    *encoded.last_mut().unwrap() ^= 1;
+    let data = document(&track(1, true, &[]), &encoded, &[], &[], false);
+    let mut demux = reader(&data);
+    let mut packet_count = 0;
+    loop {
+        match demux.poll() {
+            Ok(DemuxEvent::Packet(_)) => packet_count += 1,
+            Ok(DemuxEvent::End(_)) => panic!("corrupt Cluster ended successfully"),
+            Err(DemuxError::Stream(StreamError::Invalid("CRC-32 mismatch"))) => break,
+            Err(error) => panic!("{error}"),
+            _ => (),
+        }
+    }
+    assert_eq!(packet_count, 1); // Provisional until the Cluster CRC completes.
+    assert!(matches!(demux.poll(), Err(DemuxError::Failed)));
+}
+
+#[test]
+fn sequential_crc_rejects_invalid_placement_size_duplicate_and_unknown_parent() {
+    let valid = info(&[]);
+    let tracks = element(TRACKS, &track(1, true, &[]));
+    let mut duplicate = element(0xbf, &[0; 4]);
+    duplicate.extend(element(0xbf, &[0; 4]));
+    for (payload, expected) in [
+        (duplicate, "CRC-32 must be first child"),
+        (element(0xbf, &[0; 3]), "CRC-32 requires four bytes"),
+        (element(0xbf, &[0; 5]), "CRC-32 requires four bytes"),
+    ] {
+        let mut segment = payload;
+        segment.extend(&valid);
+        segment.extend(&tracks);
+        let mut data = header(&[]);
+        data.extend(element(SEGMENT, &segment));
+        assert!(matches!(
+            drain(&mut reader(&data)),
+            Err(DemuxError::Stream(StreamError::Invalid(reason))) if reason == expected
+        ));
+    }
+    let mut data = header(&[]);
+    data.extend(element(0xbf, &[0; 4]));
+    assert!(matches!(
+        drain(&mut reader(&data)),
+        Err(DemuxError::Stream(StreamError::Invalid(
+            "CRC-32 without parent"
+        )))
+    ));
+
+    let mut segment = element(0xbf, &[0; 4]);
+    segment.extend(valid);
+    segment.extend(tracks);
+    let mut data = header(&[]);
+    data.extend(unknown(SEGMENT, &segment));
+    assert!(matches!(
+        drain(&mut reader(&data)),
+        Err(DemuxError::Stream(StreamError::Invalid(
+            "CRC-32 requires finite complete parent"
+        )))
+    ));
+}
+
+#[test]
+fn crc_uses_exact_encoded_bytes_and_resolves_unknown_child_lookahead() {
+    // A nonminimal but valid two-byte encoded size is significant for CRC.
+    let mut cluster = vec![0xe7, 0x40, 0x01, 0x00];
+    cluster.extend(element(0xa3, &block(1, 0, 0x80, &[5])));
+    let mut segment = info(&[]);
+    segment.extend(element(TRACKS, &track(1, true, &[])));
+    segment.extend(unknown(CLUSTER, &cluster));
+    segment.extend(element(CLUSTER, &number(0xe7, 1)));
+    let mut data = header(&[]);
+    data.extend(crc_master(SEGMENT, &segment));
+    let (packets, _) = drain(&mut reader(&data)).unwrap();
+    assert_eq!(packets[0].data, [5]);
+}
+
+#[test]
+fn finite_opaque_seekhead_tags_cues_validate_leading_crc() {
+    for id in [0x114d9b74, 0x1254c367, 0x1c53bb6b] {
+        let payload = [0x01, 0xff, 0x00]; // Deliberately uninterpreted descendants.
+        let encoded = crc_master(id, &payload);
+        let mut segment = info(&[]);
+        segment.extend(element(TRACKS, &track(1, true, &[])));
+        segment.extend(&encoded);
+        let mut data = header(&[]);
+        data.extend(element(SEGMENT, &segment));
+        assert!(drain(&mut reader(&data)).is_ok());
+        // Changing a skipped byte must cause terminal CRC failure.
+        *data.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            drain(&mut reader(&data)),
+            Err(DemuxError::Stream(StreamError::Invalid("CRC-32 mismatch")))
+        ));
+
+        let mut segment = info(&[]);
+        segment.extend(element(TRACKS, &track(1, true, &[])));
+        segment.extend(element(id, &[0xbf, 0x84, 0]));
+        let mut data = header(&[]);
+        data.extend(element(SEGMENT, &segment));
+        assert!(matches!(
+            drain(&mut reader(&data)),
+            Err(DemuxError::Stream(StreamError::Invalid(
+                "truncated CRC-32 element in opaque master"
+            )))
+        ));
+    }
+}
+
+#[test]
+fn crc_fragmentation_budget_pauses_and_finite_truncation_remain_exact() {
+    let mut segment = crc_master(0x114d9b74, &[0x01, 0x02]);
+    let mut info_payload = element(0x4d80, b"mux");
+    info_payload.extend(element(0x5741, b"writer"));
+    segment.extend(crc_master(INFO, &info_payload));
+    segment.extend(crc_master(TRACKS, &track(1, true, &[])));
+    let mut cluster = number(0xe7, 0);
+    cluster.extend(element(0xa3, &block(1, 0, 0x80, &[9, 8, 7])));
+    segment.extend(crc_master(CLUSTER, &cluster));
+    segment.extend(crc_master(0x1c53bb6b, &[0x01, 0xff]));
+    let mut data = header(&[]);
+    data.extend(crc_master(SEGMENT, &segment));
+
+    let expected = drain(&mut reader(&data)).unwrap();
+    let mut limits = DemuxLimits::default();
+    limits.framing.max_read_calls = 1;
+    limits.framing.max_read_bytes = 1;
+    limits.max_events_per_poll = 1;
+    for position in 0..=data.len() {
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::Interrupted] {
+            let mut input = source(&data, 1);
+            input.fail = Some((position, kind));
+            let mut demux = Demuxer::new(input, AudioSelection::First, limits).unwrap();
+            assert_eq!(drain(&mut demux).unwrap(), expected, "{position} {kind:?}");
+        }
+    }
+    for length in 0..data.len() {
+        let mut demux = reader(&data[..length]);
+        assert!(drain(&mut demux).is_err(), "cut {length}");
     }
 }

@@ -1,6 +1,6 @@
 use super::{Fallback, Preparation, SeekError, SeekLimits, SeekRequest, SeekResult, cancelled};
 use crate::source::{ByteExtent, RangeReader, ReadAt, SourceError};
-use crate::stream::Header;
+use crate::stream::{Header, crc32_update};
 use crate::{ElementSize, Parsed, parse_id, parse_size};
 use std::io;
 use std::sync::atomic::AtomicBool;
@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 const CLUSTER: u32 = 0x1f43b675;
 const CUES: u32 = 0x1c53bb6b;
 const SEEKHEAD: u32 = 0x114d9b74;
+const CRC32: u32 = 0xbf;
 fn invalid(offset: u64, reason: &'static str) -> SeekError {
     SeekError::Invalid { offset, reason }
 }
@@ -275,6 +276,8 @@ impl Index {
                         self.add(Entry::new(cluster, position), limits.max_entries)?;
                         self.unknown = None;
                         self.position = position;
+                    } else if child.id.value() == CRC32 {
+                        return Err(SeekError::Unsupported("CRC-32 in unknown-size Cluster"));
                     } else if cluster_child(child.id.value()) {
                         self.unknown = Some((cluster, end(child, self.end)?));
                     } else {
@@ -288,6 +291,9 @@ impl Index {
                 }
                 let next = header(input, self.position, self.end, self.size_width, cancel)?;
                 let id = next.id.value();
+                if id == CRC32 {
+                    return Err(SeekError::Unsupported("CRC-32 on Segment while seeking"));
+                }
                 if !top(id) && id != 0xec {
                     return Err(invalid(next.offset, "unsupported Segment child"));
                 }
@@ -539,6 +545,18 @@ fn scan_optional<S: ReadAt>(
         let child = header(input, position, cluster.end, width, work.cancel)?;
         let finish = end(child, cluster.end)?;
         match child.id.value() {
+            CRC32 => {
+                if position != cluster.header.data_offset {
+                    return Err(invalid(position, "CRC-32 is not the first child"));
+                }
+                if cue.is_none() {
+                    return Err(SeekError::Unsupported("CRC-32 during fallback seek scan"));
+                }
+                if cluster.header.size == ElementSize::Unknown {
+                    return Err(SeekError::Unsupported("CRC-32 in unknown-size Cluster"));
+                }
+                verify_positional_crc(input, child, finish, cluster.end, work.cancel)?;
+            }
             0xe7 => {
                 if timestamp.is_some() {
                     return Err(invalid(position, "duplicate Cluster Timestamp"));
@@ -560,7 +578,7 @@ fn scan_optional<S: ReadAt>(
                 let base = timestamp
                     .ok_or_else(|| invalid(position, "block precedes Cluster Timestamp"))?;
                 let block = if child.id.value() == 0xa0 {
-                    group_block(input, child, finish, width, work)?
+                    group_block(input, child, finish, width, cue.is_some(), work)?
                 } else {
                     child
                 };
@@ -605,6 +623,7 @@ fn group_block<S: ReadAt>(
     group: Header,
     finish: u64,
     width: u8,
+    allow_crc: bool,
     work: &mut Work<'_>,
 ) -> Result<Header, SeekError> {
     let mut position = group.data_offset;
@@ -613,6 +632,16 @@ fn group_block<S: ReadAt>(
         work.step()?;
         let child = header(input, position, finish, width, work.cancel)?;
         match child.id.value() {
+            CRC32 => {
+                if position != group.data_offset {
+                    return Err(invalid(position, "CRC-32 is not the first child"));
+                }
+                if !allow_crc {
+                    return Err(SeekError::Unsupported("CRC-32 during fallback seek scan"));
+                }
+                let crc_end = end(child, finish)?;
+                verify_positional_crc(input, child, crc_end, finish, work.cancel)?;
+            }
             0xa1 => {
                 if block.replace(child).is_some() {
                     return Err(invalid(position, "duplicate Block"));
@@ -626,6 +655,35 @@ fn group_block<S: ReadAt>(
     }
     block.ok_or_else(|| invalid(group.offset, "BlockGroup lacks Block"))
 }
+// Only invoked for a directed, selected finite access point. Read limits and
+// cancellation apply to every chunk. No new packet position is committed
+// until the checksum and the existing semantic scan both succeed.
+fn verify_positional_crc<S: ReadAt>(
+    input: &mut RangeReader<S>,
+    checksum: Header,
+    mut position: u64,
+    parent_end: u64,
+    cancel: &AtomicBool,
+) -> Result<(), SeekError> {
+    if position - checksum.data_offset != 4 {
+        return Err(invalid(checksum.offset, "CRC-32 must contain four bytes"));
+    }
+    let mut stored = [0; 4];
+    exact(input, checksum.data_offset, &mut stored, cancel)?;
+    let mut state = u32::MAX;
+    let mut buffer = [0; 8192];
+    while position < parent_end {
+        let len = (parent_end - position).min(buffer.len() as u64) as usize;
+        exact(input, position, &mut buffer[..len], cancel)?;
+        state = crc32_update(state, &buffer[..len]);
+        position += len as u64;
+    }
+    if !state != u32::from_le_bytes(stored) {
+        return Err(invalid(checksum.offset, "CRC-32 mismatch"));
+    }
+    Ok(())
+}
+
 fn block_prefix<S: ReadAt>(
     input: &mut RangeReader<S>,
     block: Header,
@@ -681,6 +739,40 @@ struct Item<'a> {
 }
 impl Parser<'_> {
     fn next<'a>(&mut self, bytes: &mut &'a [u8], offset: &mut u64) -> Result<Item<'a>, SeekError> {
+        let item = self.raw_next(bytes, offset)?;
+        if item.id == CRC32 {
+            return Err(invalid(item.offset, "CRC-32 is not the first child"));
+        }
+        Ok(item)
+    }
+
+    fn first_crc(&mut self, bytes: &mut &[u8], offset: &mut u64) -> Result<(), SeekError> {
+        if bytes.first() != Some(&(CRC32 as u8)) {
+            return Ok(());
+        }
+        // The entire finite master is already in the bounded index buffer.
+        // Its checksum includes nested element headers and nested checksums.
+        let checksum = self.raw_next(bytes, offset)?;
+        let stored: [u8; 4] = checksum
+            .bytes
+            .try_into()
+            .map_err(|_| invalid(checksum.offset, "CRC-32 must contain four bytes"))?;
+        let mut state = u32::MAX;
+        for chunk in bytes.chunks(8192) {
+            cancelled(self.cancel)?;
+            state = crc32_update(state, chunk);
+        }
+        if !state != u32::from_le_bytes(stored) {
+            return Err(invalid(checksum.offset, "CRC-32 mismatch"));
+        }
+        Ok(())
+    }
+
+    fn raw_next<'a>(
+        &mut self,
+        bytes: &mut &'a [u8],
+        offset: &mut u64,
+    ) -> Result<Item<'a>, SeekError> {
         cancelled(self.cancel)?;
         if self.count >= self.max {
             return Err(SeekError::Limit("index elements"));
@@ -709,9 +801,6 @@ impl Parser<'_> {
             .checked_add(size)
             .filter(|&end| end <= bytes.len())
             .ok_or_else(|| invalid(*offset, "index child overrun"))?;
-        if id.value() == 0xbf {
-            return Err(SeekError::Unsupported("CRC-32 verification"));
-        }
         let item = Item {
             id: id.value(),
             offset: *offset,
@@ -729,6 +818,7 @@ impl Parser<'_> {
         max: usize,
     ) -> Result<Vec<Cue>, SeekError> {
         let mut output = Vec::new();
+        self.first_crc(&mut bytes, &mut offset)?;
         while !bytes.is_empty() {
             let point = self.next(&mut bytes, &mut offset)?;
             if point.id == 0xec {
@@ -739,6 +829,7 @@ impl Parser<'_> {
             }
             let mut children = point.bytes;
             let mut position = point.data_offset;
+            self.first_crc(&mut children, &mut position)?;
             let mut time = None;
             let begin = output.len();
             while !children.is_empty() {
@@ -779,6 +870,7 @@ impl Parser<'_> {
     fn cue_position(&mut self, item: Item<'_>) -> Result<Cue, SeekError> {
         let mut bytes = item.bytes;
         let mut offset = item.data_offset;
+        self.first_crc(&mut bytes, &mut offset)?;
         let (mut track, mut cluster, mut relative, mut state, mut duration, mut block_number) =
             (None, None, None, None, None, None);
         while !bytes.is_empty() {
@@ -819,6 +911,7 @@ impl Parser<'_> {
         max: usize,
     ) -> Result<Vec<(u32, u64)>, SeekError> {
         let mut output = Vec::new();
+        self.first_crc(&mut bytes, &mut offset)?;
         while !bytes.is_empty() {
             let seek = self.next(&mut bytes, &mut offset)?;
             if seek.id == 0xec {
@@ -829,6 +922,7 @@ impl Parser<'_> {
             }
             let mut children = seek.bytes;
             let mut position = seek.data_offset;
+            self.first_crc(&mut children, &mut position)?;
             let (mut id, mut target) = (None, None);
             while !children.is_empty() {
                 let child = self.next(&mut children, &mut position)?;
@@ -1219,5 +1313,181 @@ mod cached_work_tests {
         assert_eq!(again, old);
         assert!(calls.get() > before);
         assert_eq!(index.cached_track, None);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod crc_tests {
+    use super::*;
+
+    #[test]
+    fn verify_first_index_crc_before_semantic_parse() {
+        // Independent IEEE CRC-32 witness over one complete CuePoint.
+        let payload = [
+            0xbf, 0x84, 0x71, 0x98, 0xa9, 0x1f, 0xbb, 0x8b, 0xb3, 0x81, 0x64, 0xb7, 0x86, 0xf7,
+            0x81, 0x02, 0xf1, 0x81, 0x00,
+        ];
+        let cancel = AtomicBool::new(false);
+        let mut parser = Parser {
+            count: 0,
+            max: 8,
+            max_tracks: 2,
+            size_width: 8,
+            cancel: &cancel,
+        };
+        let cues = parser.cues(&payload, 0, 1).unwrap();
+        assert_eq!(cues[0].time, 100);
+        assert_eq!(cues[0].track, 2);
+        assert_eq!(parser.count, 6);
+    }
+
+    fn hex(value: &str) -> Vec<u8> {
+        value
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    fn parser(cancel: &AtomicBool) -> Parser<'_> {
+        Parser {
+            count: 0,
+            max: 20,
+            max_tracks: 2,
+            size_width: 8,
+            cancel,
+        }
+    }
+
+    #[test]
+    fn nested_index_crc_and_seekhead_are_verified() {
+        let cancel = AtomicBool::new(false);
+        // All three checksum values computed independently over each raw
+        // parent payload excluding its own CRC child.
+        let cues = hex("bf846cfcf2a2bb97bf84788a8b76b38164b78cbf8446694409f78102f18100");
+        let mut p = parser(&cancel);
+        assert_eq!(p.cues(&cues, 0, 1).unwrap()[0].track, 2);
+        assert_eq!(p.count, 8);
+        let seek = hex("bf8448c823314dbb91bf844a755e6c53ab841c53bb6b53ac8100");
+        assert_eq!(p.seeks(&seek, 0, 1).unwrap(), [(CUES, 0)]);
+        // Both outer checksums are valid; innermost checksum is corrupt.
+        let corrupt = hex("bf84837fd743bb97bf8446e14999b38164b78cbf8447694409f78102f18100");
+        assert!(matches!(
+            parser(&cancel).cues(&corrupt, 0, 1),
+            Err(SeekError::Invalid {
+                reason: "CRC-32 mismatch",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn index_crc_refuses_wrong_size_late_duplicate_and_exhaustion() {
+        let cancel = AtomicBool::new(false);
+        let mut p = parser(&cancel);
+        for bytes in ["bf83000000", "bf840000", "ec80bf8400000000"] {
+            assert!(matches!(
+                p.cues(&hex(bytes), 0, 1),
+                Err(SeekError::Invalid { .. })
+            ));
+        }
+        // A valid outer CRC with a duplicate checksum in the same master.
+        let duplicate = hex("bf845116381ebf8400000000");
+        assert!(matches!(
+            parser(&cancel).cues(&duplicate, 0, 1),
+            Err(SeekError::Invalid {
+                reason: "CRC-32 is not the first child",
+                ..
+            })
+        ));
+        let mut p = parser(&cancel);
+        p.max = 0;
+        assert!(matches!(
+            p.cues(&hex("bf8400000000"), 0, 1),
+            Err(SeekError::Limit("index elements"))
+        ));
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            parser(&cancel).cues(&hex("bf8400000000"), 0, 1),
+            Err(SeekError::Cancelled)
+        ));
+    }
+
+    fn scan(bytes: Vec<u8>, cue: bool, max_bytes: u64) -> Result<Option<Block>, SeekError> {
+        let cancel = AtomicBool::new(false);
+        let source = crate::source::SeekSource::new(std::io::Cursor::new(bytes), 1);
+        let limits = crate::source::ReadLimits {
+            max_bytes,
+            ..Default::default()
+        };
+        let mut reader = RangeReader::new(source, limits).unwrap();
+        let length = reader.snapshot().length;
+        let cluster = header(&mut reader, 0, length, 8, &cancel)?;
+        let mut work = Work {
+            remaining: 100,
+            cancel: &cancel,
+        };
+        scan_optional(
+            &mut reader,
+            Entry::new(cluster, length),
+            8,
+            2,
+            cue.then_some(Cue {
+                time: 100,
+                track: 2,
+                cluster: 0,
+                relative: None,
+                state: 0,
+                offset: 0,
+            }),
+            &mut work,
+        )
+    }
+
+    #[test]
+    fn directed_finite_cluster_and_group_crc_under_read_budget() {
+        let valid = hex("1f43b67598bf8427c08dcbe78164a08dbf840d5c69d9a1858200008055");
+        assert_eq!(scan(valid.clone(), true, 1000).unwrap().unwrap().ticks, 100);
+        assert!(matches!(
+            scan(valid.clone(), false, 1000),
+            Err(SeekError::Unsupported("CRC-32 during fallback seek scan"))
+        ));
+        assert!(matches!(
+            scan(valid.clone(), true, 20),
+            Err(SeekError::Source(SourceError::Limit))
+        ));
+        let mut corrupt = valid;
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            scan(corrupt, true, 1000),
+            Err(SeekError::Invalid {
+                reason: "CRC-32 mismatch",
+                ..
+            })
+        ));
+        let corrupt_nested = hex("1f43b67598bf84e71f030ae78164a08dbf840c5c69d9a1858200008055");
+        assert!(matches!(
+            scan(corrupt_nested, true, 1000),
+            Err(SeekError::Invalid {
+                reason: "CRC-32 mismatch",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn segment_crc_is_explicitly_unsupported_for_positioning() {
+        let cancel = AtomicBool::new(false);
+        let source =
+            crate::source::SeekSource::new(std::io::Cursor::new(hex("1853806786bf8400000000")), 1);
+        let mut reader = RangeReader::new(source, crate::source::ReadLimits::default()).unwrap();
+        let length = reader.snapshot().length;
+        let segment = header(&mut reader, 0, length, 8, &cancel).unwrap();
+        let mut index = Index::new(segment, 8, length).unwrap();
+        assert!(matches!(
+            index.prepare(&mut reader, SeekLimits::default(), &cancel),
+            Err(SeekError::Unsupported("CRC-32 on Segment while seeking"))
+        ));
     }
 }

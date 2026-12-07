@@ -95,7 +95,7 @@ pub(super) const ENTRIES: &[ElementSpec] = &[
         id: 0xbf,
         parent: Parent::Global,
         kind: META,
-    }, // CRC: unsupported
+    }, // CRC-32: verified by the framing reader in supported scopes
 ];
 
 pub(super) fn repeatable(id: u32) -> bool {

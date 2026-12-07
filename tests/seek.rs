@@ -77,6 +77,16 @@ fn fixture_options(
     width: usize,
     payload_size: usize,
 ) -> Fixture {
+    fixture_crc_options(unknown, cue_track, width, payload_size, false)
+}
+
+fn fixture_crc_options(
+    unknown: bool,
+    cue_track: Option<u64>,
+    width: usize,
+    payload_size: usize,
+    checksum: bool,
+) -> Fixture {
     let mut ebml = element(0x4282, b"webm");
     ebml.extend(number(0x4287, 4));
     ebml.extend(number(0x4285, 2));
@@ -112,12 +122,24 @@ fn fixture_options(
         );
         group.extend(number(0x9b, 40));
         group.extend(element(0x75a2, &[9]));
+        if checksum {
+            let mut checked_group = element(0xbf, &reference_crc(&group).to_le_bytes());
+            checked_group.extend(group);
+            group = checked_group;
+        }
         cluster.extend(element(0xa0, &group));
+        if checksum {
+            let mut checked_cluster = element(0xbf, &reference_crc(&cluster).to_le_bytes());
+            audio_relative += checked_cluster.len() as u64;
+            checked_cluster.extend(cluster);
+            cluster = checked_cluster;
+        }
         let framed = master(0x1f43b675, &cluster, unknown);
         if i == 2 {
             fake = segment.len() as u64
                 + (framed.len() - cluster.len()) as u64
-                + fake_in_cluster as u64;
+                + fake_in_cluster as u64
+                + if checksum { 6 } else { 0 };
         }
         segment.extend(framed);
     }
@@ -864,8 +886,21 @@ fn tiny_metadata_call_budgets_resume_and_prepare_steps_are_explicit() {
     assert!(refusals > 0);
 }
 
-#[test]
-fn well_formed_index_crc_is_unsupported_rather_than_corrupt() {
+// Direct MSB-first reference with reflected input/output. This test helper
+// is independent of the production reflected-byte update routine.
+fn reference_crc(bytes: &[u8]) -> u32 {
+    let mut state = u32::MAX;
+    for &byte in bytes {
+        state ^= u32::from(byte.reverse_bits()) << 24;
+        for _ in 0..8 {
+            let high = state >> 31;
+            state = (state << 1) ^ (0x04c11db7 & 0u32.wrapping_sub(high));
+        }
+    }
+    !state.reverse_bits()
+}
+
+fn index_crc_fixture(valid: bool) -> Vec<u8> {
     let f = fixture_options(false, Some(2), 1, 32);
     let at = f
         .bytes
@@ -878,7 +913,12 @@ fn well_formed_index_crc_is_unsupported_rather_than_corrupt() {
         len = len * 256 + usize::from(*byte);
     }
     let payload = at + 4 + width;
-    let mut contents = element(0xbf, &[0, 0, 0, 0]);
+    let checksum = if valid {
+        reference_crc(&f.bytes[payload..payload + len])
+    } else {
+        0
+    };
+    let mut contents = element(0xbf, &checksum.to_le_bytes());
     contents.extend_from_slice(&f.bytes[payload..payload + len]);
     let data_offset = (f.clusters[0] - f.cue_positions[0]) as usize;
     let mut segment = f.bytes[data_offset..at].to_vec();
@@ -891,11 +931,24 @@ fn well_formed_index_crc_is_unsupported_rather_than_corrupt() {
         .unwrap();
     let mut bytes = f.bytes[..segment_at].to_vec();
     bytes.extend(element(0x18538067, &segment));
-    let mut reader = reader(bytes);
+    bytes
+}
+
+#[test]
+fn index_crc_is_verified_before_preparation_commits() {
+    assert_eq!(reference_crc(b"123456789"), 0xcbf43926);
+    let cancel = AtomicBool::new(false);
+    let mut valid = reader(index_crc_fixture(true));
+    assert!(prepare(&mut valid, &cancel).is_ok());
+    let mut corrupt = reader(index_crc_fixture(false));
     assert!(matches!(
-        prepare(&mut reader, &AtomicBool::new(false)),
-        Err(SeekError::Unsupported("CRC-32 verification"))
+        prepare(&mut corrupt, &cancel),
+        Err(SeekError::Invalid {
+            reason: "CRC-32 mismatch",
+            ..
+        })
     ));
+    assert!(matches!(corrupt.prepare(&cancel), Err(SeekError::Failed)));
 }
 
 #[test]
@@ -1737,4 +1790,217 @@ fn prepared_source_full_scan_refusal_never_opens_a_session() {
         }
     }
     assert_eq!(refusals, 16);
+}
+
+#[test]
+fn directed_crc_seek_checks_only_selected_cluster_before_commit() {
+    let cancel = AtomicBool::new(false);
+    let f = fixture_crc_options(false, Some(2), 1, 16_384, true);
+    let expected = sequential(&f.bytes);
+    let mut seek_reader = reader(f.bytes.clone());
+    prepare(&mut seek_reader, &cancel).unwrap();
+    let request = SeekRequest {
+        timestamp_ns: 250_000,
+        preroll_ns: 50_000,
+    };
+    let result = seek_reader.seek(request, &cancel).unwrap();
+    assert_eq!(result.cluster_offset, f.clusters[1]);
+    assert!(seek_reader.read_report().bytes > 16_384);
+    // All reads are restricted to the selected Cluster, not skipped media.
+    assert!(
+        seek_reader
+            .read_report()
+            .extents
+            .iter()
+            .all(|range| range.start >= f.clusters[1] && range.end <= f.clusters[2])
+    );
+    assert_eq!(
+        suffix(&mut seek_reader, &cancel, result.cluster_offset),
+        expected
+            .iter()
+            .filter(|p| p.offset >= result.cluster_offset)
+            .cloned()
+            .collect::<Vec<_>>()
+    );
+    let mut corrupt = f.bytes.clone();
+    // The checksum is the first child of each finite Cluster.
+    let at = f.clusters[1] as usize + 4;
+    let width = corrupt[at].leading_zeros() as usize + 1;
+    assert_eq!(&corrupt[at + width..at + width + 2], &[0xbf, 0x84]);
+    corrupt[at + width + 2] ^= 1;
+    let mut bad = reader(corrupt);
+    prepare(&mut bad, &cancel).unwrap();
+    assert!(matches!(
+        bad.seek(request, &cancel),
+        Err(SeekError::Invalid {
+            reason: "CRC-32 mismatch",
+            ..
+        })
+    ));
+    assert!(matches!(bad.seek(request, &cancel), Err(SeekError::Failed)));
+
+    let mut limited = SeekReader::new(
+        SeekSource::new(Cursor::new(f.bytes), 1),
+        AudioSelection::Number(2),
+        DemuxLimits::default(),
+        SeekLimits {
+            read: unlace::source::ReadLimits {
+                max_bytes: 4096,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    prepare(&mut limited, &cancel).unwrap();
+    assert!(matches!(
+        limited.seek(request, &cancel),
+        Err(SeekError::Source(unlace::source::SourceError::Limit))
+    ));
+    assert!(matches!(
+        limited.poll(&cancel),
+        Err(SeekError::Configuration)
+    ));
+}
+
+#[test]
+fn crc_clusters_remain_unsupported_without_directed_cues_or_finite_boundary() {
+    let cancel = AtomicBool::new(false);
+    let f = fixture_crc_options(false, None, 1, 32, true);
+    let mut fallback = reader(f.bytes);
+    prepare(&mut fallback, &cancel).unwrap();
+    assert!(matches!(
+        fallback.seek(
+            SeekRequest {
+                timestamp_ns: 250_000,
+                preroll_ns: 50_000
+            },
+            &cancel
+        ),
+        Err(SeekError::Unsupported("CRC-32 during fallback seek scan"))
+    ));
+    let f = fixture_crc_options(true, Some(2), 1, 32, true);
+    let mut unknown = reader(f.bytes);
+    assert!(matches!(
+        prepare(&mut unknown, &cancel),
+        Err(SeekError::Unsupported("CRC-32 in unknown-size Cluster"))
+    ));
+}
+
+#[test]
+fn selected_crc_read_retry_does_not_commit_access_point() {
+    for cancellation in [false, true] {
+        let f = fixture_crc_options(false, Some(2), 1, 16_384, true);
+        let source = Ranges::new(f.bytes);
+        let cancel = source.0.borrow().cancel.clone();
+        let mut reader = ranged(source.clone(), SeekLimits::default());
+        prepare(&mut reader, &cancel).unwrap();
+        let request = SeekRequest {
+            timestamp_ns: 250_000,
+            preroll_ns: 50_000,
+        };
+        if cancellation {
+            let mut state = source.0.borrow_mut();
+            state.cancel_at = Some(state.calls + 5);
+        } else {
+            let at = f.clusters[1] as usize + 100;
+            source.0.borrow_mut().hole = Some((at, at + 1));
+        }
+        let failed = reader.seek(request, &cancel);
+        if cancellation {
+            assert!(matches!(failed, Err(SeekError::Cancelled)));
+        } else {
+            assert!(matches!(
+                failed,
+                Err(SeekError::Source(SourceError::NeedRange(_)))
+            ));
+        }
+        source.0.borrow_mut().hole = None;
+        source.0.borrow_mut().cancel_at = None;
+        cancel.store(false, Ordering::Relaxed);
+        assert!(matches!(
+            reader.poll(&cancel),
+            Err(SeekError::Configuration)
+        ));
+        assert_eq!(
+            reader.seek(request, &cancel).unwrap().cluster_offset,
+            f.clusters[1]
+        );
+    }
+}
+
+#[test]
+fn valid_segment_crc_does_not_admit_positional_seek() {
+    let f = fixture_options(false, Some(2), 1, 32);
+    let payload_start = (f.clusters[0] - f.cue_positions[0]) as usize;
+    let segment_at = f
+        .bytes
+        .windows(4)
+        .position(|b| b == [0x18, 0x53, 0x80, 0x67])
+        .unwrap();
+    let body = &f.bytes[payload_start..];
+    let mut checked = element(0xbf, &reference_crc(body).to_le_bytes());
+    checked.extend_from_slice(body);
+    let mut bytes = f.bytes[..segment_at].to_vec();
+    bytes.extend(element(0x18538067, &checked));
+    // Sequential completeness is legal for a verified finite Segment, but
+    // restarting a child would skip bytes covered by its active checksum.
+    assert!(!sequential(&bytes).is_empty());
+    let mut reader = reader(bytes);
+    assert!(matches!(
+        prepare(&mut reader, &AtomicBool::new(false)),
+        Err(SeekError::Demux(unlace::demux::DemuxError::Unsupported(
+            "positional Segment CRC-32 verification"
+        )))
+    ));
+}
+
+#[test]
+fn failed_crc_read_preserves_active_verified_suffix() {
+    let f = fixture_crc_options(false, Some(2), 1, 16_384, true);
+    let expected = sequential(&f.bytes);
+    let source = Ranges::new(f.bytes);
+    let cancel = source.0.borrow().cancel.clone();
+    let mut reader = ranged(source.clone(), SeekLimits::default());
+    prepare(&mut reader, &cancel).unwrap();
+    let first = reader
+        .seek(
+            SeekRequest {
+                timestamp_ns: 150_000,
+                preroll_ns: 50_000,
+            },
+            &cancel,
+        )
+        .unwrap();
+    loop {
+        if let SeekEvent::Packet(p) = reader.poll(&cancel).unwrap() {
+            assert_eq!(packet(p), expected[0]);
+            break;
+        }
+    }
+    let hole = f.clusters[1] as usize + 100;
+    source.0.borrow_mut().hole = Some((hole, hole + 1));
+    let request = SeekRequest {
+        timestamp_ns: 250_000,
+        preroll_ns: 50_000,
+    };
+    assert!(matches!(
+        reader.seek(request, &cancel),
+        Err(SeekError::Source(SourceError::NeedRange(_)))
+    ));
+    source.0.borrow_mut().hole = None;
+    {
+        let mut state = source.0.borrow_mut();
+        state.cancel_at = Some(state.calls + 5);
+    }
+    assert!(matches!(
+        reader.seek(request, &cancel),
+        Err(SeekError::Cancelled)
+    ));
+    source.0.borrow_mut().cancel_at = None;
+    cancel.store(false, Ordering::Relaxed);
+    assert_eq!(
+        suffix(&mut reader, &cancel, first.cluster_offset),
+        expected[1..]
+    );
 }

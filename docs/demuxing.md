@@ -94,14 +94,33 @@ for selected audio also return Unsupported before packet emission. Finite
 BlockAdditions on unselected tracks are skipped opaquely after resolving the
 group track, even when additions precede Block. Outer boundaries and skip limits
 are checked; their descendants and semantic validity are not. MaxBlockAdditionID
-is retained as a declaration and does not itself imply additions occur. CRC-32 returns
-Unsupported until checksum verification is implemented; it is never ignored.
+is retained as a declaration and does not itself imply additions occur.
+
+For parsed finite masters, a CRC-32 must be their first direct child and exactly
+four bytes. The reader verifies the IEEE CRC-32 over the actual encoded parent
+payload excluding that CRC element itself, including exact child headers,
+skipped payload bytes and nested CRC elements. Root, late, duplicate,
+wrong-sized and unknown-size-parent CRC elements are rejected. Verification
+occurs before the corresponding master End; a mismatch is terminal. Earlier
+selected packets and metadata remain provisional under any enclosing pending
+CRC, so a caller must drain through successful End. BlockGroup packets and
+Info/Tracks completion cannot be emitted before that master's own checksum
+has been validated. This does not establish source authenticity.
+
+For the finite opaque SeekHead, Cues and Tags masters, a leading direct CRC-32
+is also verified against the remainder of that exact stored payload, without
+retaining it or interpreting its children. Their nested checksums and child
+placement or occurrence semantics (including late CRC elements) remain outside
+validation. Positional seeking has its own separate verification contract; a
+Segment CRC cannot be verified by a resumed suffix and remains unsupported
+there.
 Chained EBML documents and multiple Segments return Unsupported.
 
 Known finite SeekHead, Cues, Tags, Chapters, Attachments, Video and selected
 ancillary scalar values are skipped opaquely. Their outer boundaries and skip
-size limits are checked; their descendants, checksums, index destinations and
-semantic validity are not. Unknown IDs fail explicitly. The static schema in
+size limits are checked. Only the leading direct checksums in SeekHead, Cues
+and Tags described above are verified; other checksums, descendants, index
+destinations and semantic validity are not. Unknown IDs fail explicitly. The static schema in
 `src/demux/schema.rs` is the exact recognized set. Not every Matroska extension,
 scalar constraint, version-dependent rule or codec-specific WebM constraint is
 validated. End therefore reports this subset's structural result, not universal

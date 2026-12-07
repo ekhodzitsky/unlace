@@ -317,9 +317,12 @@ pub(crate) enum Action {
 /// Memory is bounded by declared metadata/block limits, retained track count and
 /// fixed context/frame tables. No Seek, codec, networking or external tools are
 /// required. A blocking Read may block; work limits bound calls, not latency.
-/// The first release of this layer rejects CRC-32, content encodings, codec
-/// state changes, selected-track additions, nonunit TrackTimestampScale and
-/// chained documents explicitly. Unselected additions are skipped opaquely under
+/// Finite parsed masters with a leading CRC-32 are verified before their End.
+/// Packets and metadata are provisional until any enclosing master CRC has
+/// completed. A late checksum mismatch is terminal, never a successful End.
+/// Unsupported CRC-32 scopes, content encodings, codec state changes,
+/// selected-track additions, nonunit TrackTimestampScale and chained documents
+/// are rejected explicitly. Unselected additions are skipped opaquely under
 /// finite boundary and skip-size limits once the group track is resolved.
 /// Known ancillary finite masters may be skipped opaquely as documented.
 pub struct Demuxer<R> {
@@ -373,7 +376,7 @@ impl<R: Read> Demuxer<R> {
         let schema = stream::Schema::new(schema::ENTRIES)
             .map_err(|_| DemuxError::Invalid("internal schema"))?;
         Ok(Self {
-            reader: stream::Reader::new(source, schema, limits.framing)?,
+            reader: stream::Reader::new(source, schema, limits.framing)?.with_crc_verification(),
             limits,
             selection,
             contexts: [Context::default(); 64],
@@ -409,11 +412,13 @@ impl<R: Read> Demuxer<R> {
     }
 
     /// Finalized track metadata in file order. Partial tracks are not exposed.
+    /// Entries may remain provisional until any enclosing CRC-32 completes.
     pub fn tracks(&self) -> &[Track] {
         &self.tracks
     }
 
-    /// Segment timing after Info has ended.
+    /// Segment timing after Info has ended. An enclosing Segment CRC-32 may
+    /// still be pending.
     pub fn info(&self) -> Option<SegmentInfo> {
         self.info_done.then_some(self.info)
     }
@@ -455,6 +460,12 @@ impl<R: Read> Demuxer<R> {
             return Err(error);
         }
         let ready = self.info_done && self.tracks_done;
+        if ready && self.reader.has_segment_crc() {
+            self.failed = true;
+            return Err(DemuxError::Unsupported(
+                "positional Segment CRC-32 verification",
+            ));
+        }
         if ready && self.restart_context.is_none() {
             self.restart_context = self.contexts.first().copied();
         }
@@ -650,9 +661,8 @@ impl<R: Read> Demuxer<R> {
             0xe1 => self.building_track.offsets.audio = header.offset,
             _ => (),
         }
-        if matches!(id, 0xbf | 0x6d80 | 0x41e4 | 0xe2 | 0xa4) {
+        if matches!(id, 0x6d80 | 0x41e4 | 0xe2 | 0xa4) {
             return Err(DemuxError::Unsupported(match id {
-                0xbf => "CRC-32 verification",
                 0x6d80 => "content compression or encryption",
                 0x41e4 => "block additions",
                 0xe2 => "track operations",
@@ -962,6 +972,7 @@ impl<R: Read> Demuxer<R> {
 
     fn scalar(&mut self, id: u32) -> Result<(), DemuxError> {
         match id {
+            0xbf => (), // Structural reader verifies the checksum before parent End.
             0x4286 => self.header.version = uint_default(&self.metadata, 1)?,
             0x42f7 => self.header.read_version = uint_default(&self.metadata, 1)?,
             0x42f2 => self.header.id_width = uint_default(&self.metadata, 4)?,
