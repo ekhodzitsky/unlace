@@ -150,3 +150,16 @@ that only record this receipt are separate from the immutable published package.
 The [docs.rs API page](https://docs.rs/unlace/0.2.4/unlace/) was also verified
 available after publication. Publication does not change the
 [production assessment](release-readiness.md).
+
+### Unlace 0.2.5
+
+Published on 2026-12-07 from source commit
+`b9e42285a656a7744d7ca5c55ff78469fff1d3cb`. The downloaded archive is byte-identical
+to the locally verified package (SHA-256
+`95fc2300ef6cc68a2353b4d34ad1965c5445360e4eac5c9c6db34bca9eaf226b`).
+Independent inspection verified all 91 archive entries, source identity and
+exclusions. Rust 1.89.0 debug and release suites each passed 187 tests; formatting,
+strict Clippy, rustdoc, zero-dependency audit, packaging and publication dry-run
+passed. A separate exact-version registry consumer ran on Rust 1.89.0 and repeated
+successfully offline with its locked dependency. No hosted check was run for
+this package; no Git release tag or binary release was created.

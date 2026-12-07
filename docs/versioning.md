@@ -40,3 +40,5 @@ was published on 2026-11-04 from commit
 verified candidate. The earlier 2026-11-02 entry remains the source-milestone
 date; it is not the registry publication date. No Git release tag or GitHub
 Release was created. The owner authorized the next experimental package, 0.2.5, on 2026-12-07. Future publications require a new owner instruction.
+
+Version 0.2.5 was published on 2026-12-07. See [publication verification](verification.md#unlace-025) for the source and archive identity.

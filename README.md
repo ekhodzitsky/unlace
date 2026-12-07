@@ -90,7 +90,7 @@ Checked finalization is separate from source completeness and storage durability
 
 ## Install
 
-For the owner-authorized 0.2.5 package, use the following dependency once the version is available in the registry:
+Add the experimental library to your Cargo project:
 
 ```toml
 [dependencies]
