@@ -31,7 +31,7 @@ interpret them; it does not promise decoded audio simply because packets parsed.
 
 ## Capability boundary
 
-The current 0.2.4 source provides allocation-free EBML integer parsing,
+The current 0.2.5 source provides allocation-free EBML integer parsing,
 schema-driven framing over Read, standalone Block/SimpleBlock splitting,
 sequential selected-audio demuxing, positional sources, verified seeking and
 source-bound prepared sessions. The [contract index](README.md#current-contracts)

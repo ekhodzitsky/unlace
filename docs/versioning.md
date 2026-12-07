@@ -12,7 +12,7 @@ Use SemVer. Before 1.0, incompatible public API changes increment the minor
 version; compatible changes increment the patch version when a source milestone
 is cut. Accumulate related work under Unreleased instead of cutting a release
 for every commit. Keep Cargo.toml, Cargo.lock, documentation and examples aligned.
-The current source milestone is 0.2.4. The [changelog](../CHANGELOG.md)
+The current source milestone is 0.2.5. The [changelog](../CHANGELOG.md)
 records earlier source milestones and migration details; their original dates
 do not become registry publication dates. First publication of the unchanged
 0.2.4 API does not require an artificial version bump.
@@ -39,4 +39,4 @@ was published on 2026-11-04 from commit
 `db65b55f950caccf74bd1cc9c0705a20af7838a0`. Its downloaded archive matches the
 verified candidate. The earlier 2026-11-02 entry remains the source-milestone
 date; it is not the registry publication date. No Git release tag or GitHub
-Release was created. Future publications require a new owner instruction.
+Release was created. The owner authorized the next experimental package, 0.2.5, on 2026-12-07. Future publications require a new owner instruction.

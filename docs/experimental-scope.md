@@ -2,7 +2,7 @@
 
 This document defines the experimental public source scope. The owner authorized
 public repository visibility on 2026-11-03 and experimental crates.io publication
-of 0.2.4 on 2026-11-04. MIT is recorded in LICENSE. Other versions, Git tags and
+of 0.2.4 on 2026-11-04 and 0.2.5 on 2026-12-07. MIT is recorded in LICENSE. Other versions, Git tags and
 release-binary uploads require separate owner authorization.
 
 ## Supported source scope

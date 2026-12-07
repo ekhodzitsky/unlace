@@ -1,19 +1,19 @@
 # Release and production readiness
 
 Assessment: 2026-11-04. Dated reports retain their original source and campaign scope.
-Current source: **0.2.4, public repository, experimental crate published on crates.io**, under MIT. Tests and local
+Current source: **0.2.5, public repository, experimental publication authorized**, under MIT. Tests and local
 qualification cover Linux x86_64 with Rust 1.89.0. This page states the current
 decision; dated methods and observations remain in the [evidence index](README.md).
 
 **Scoped go for the fixed prepared local consumer. General production readiness
-is not established. Experimental crate 0.2.4 is published.**
+is not established. Experimental crate 0.2.4 is published; 0.2.5 publication is authorized.**
 
 ## Public distribution
 
 | Gate | Current disposition |
 | --- | --- |
 | License | MIT is selected and recorded in LICENSE and Cargo metadata. |
-| Source coherence | Cargo.toml and Cargo.lock agree on 0.2.4; contracts, examples and changelog describe the supported subset. [Version policy](versioning.md). |
+| Source coherence | Cargo.toml and Cargo.lock agree on 0.2.5; contracts, examples and changelog describe the supported subset. [Version policy](versioning.md). |
 | Local verification and packaging | Required Rust 1.89 checks, dependency audit and local package construction/verification pass. [Verification procedure](verification.md). Owner-authorized manual hosted source verification also passed for `3faed58`; the exact run and scope are recorded in the verification guide. |
 | Supported scope and compatibility | The [experimental policy](experimental-scope.md) defines the supported subset, pre-1.0 compatibility and private reporting route. |
 | Public reporting contact | Not yet established; retained as an experimental distribution limitation. A monitored contact is required before a supported production release. |
@@ -74,4 +74,4 @@ features is not an invented prerequisite for a defined supported consumer.
 
 The owner separately authorized the first experimental crates.io publication on
 2026-11-04. That distribution decision does not change the production dispositions
-above or authorize another package version.
+above. The owner separately authorized 0.2.5 publication on 2026-12-07.

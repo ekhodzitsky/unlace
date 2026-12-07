@@ -2,7 +2,7 @@
 
 Source milestones use SemVer. Entries do not imply a published crate or binary.
 
-## Unreleased
+## 0.2.5 - 2026-12-07
 
 - Verify leading IEEE CRC-32 checksums in supported finite sequential masters
   and leading checksums of supported opaque masters without decoding their

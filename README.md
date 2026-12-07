@@ -2,7 +2,7 @@
 
 Bounded WebM and Matroska containers in pure Rust.
 
-[![Source version: 0.2.4](docs/assets/version.svg)](Cargo.toml)
+[![Source version: 0.2.5](docs/assets/version.svg)](Cargo.toml)
 [![License: MIT](docs/assets/license.svg)](LICENSE)
 [![CI](https://github.com/ekhodzitsky/unlace/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ekhodzitsky/unlace/actions/workflows/ci.yml)
 [![Minimum Rust: 1.89.0](docs/assets/msrv.svg)](rust-toolchain.toml)
@@ -90,16 +90,16 @@ Checked finalization is separate from source completeness and storage durability
 
 ## Install
 
-Add the experimental library to your Cargo project:
+For the owner-authorized 0.2.5 package, use the following dependency once the version is available in the registry:
 
 ```toml
 [dependencies]
-unlace = "0.2.4"
+unlace = "0.2.5"
 ```
 
-[crates.io](https://crates.io/crates/unlace) | [API documentation](https://docs.rs/unlace/0.2.4/unlace/)
+[crates.io](https://crates.io/crates/unlace) | [API documentation](https://docs.rs/unlace/)
 
-Version **0.2.4** uses MIT and requires Rust **1.89** or later. There are no
+Version **0.2.5** uses MIT and requires Rust **1.89** or later. There are no
 third-party Cargo dependencies. The experimental scope and production limits
 below also apply to registry installation.
 

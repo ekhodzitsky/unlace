@@ -2,7 +2,7 @@
 
 Use the pinned Rust 1.89.0 toolchain from the repository root. Ordinary checks
 need no network, third-party Cargo dependencies, external codecs or downloaded
-media. Current source and API are 0.2.4; source versions do not imply publication
+media. Current source and API are 0.2.5; source versions do not imply publication
 or production qualification.
 
 ## Required local checks
@@ -21,7 +21,7 @@ a local toolchain. Clippy covers all examples and test targets. The dependency
 check inspects locked offline Cargo metadata and rejects normal, build,
 development, optional and target-specific third-party dependencies.
 
-The 0.2.4 suite has eight unit tests, 154 integration tests and eight doctests,
+The historical 0.2.4 suite had eight unit tests, 154 integration tests and eight doctests,
 including two compile-fail checks for prepared-session ownership. These are
 suite counts, not a coverage percentage. Synthetic fixtures exercise exact
 bytes, timestamps/trim, lacing, EOF/completeness, bounds, source faults,
@@ -84,7 +84,7 @@ workflow status for main; it is not a production-readiness certificate.
 
 | Badge | Authoritative source |
 | --- | --- |
-| Source 0.2.4 | [Cargo.toml](../Cargo.toml) package.version and [Cargo.lock](../Cargo.lock); this badge identifies the source version; registry availability and Git release tags are separate facts. |
+| Source 0.2.5 | [Cargo.toml](../Cargo.toml) package.version and [Cargo.lock](../Cargo.lock); this badge identifies the source version; registry availability and Git release tags are separate facts. |
 | MIT | Cargo license metadata and the actual [LICENSE](../LICENSE) notice. |
 | Rust 1.89.0 | Cargo rust-version 1.89 and [rust-toolchain.toml](../rust-toolchain.toml) channel 1.89.0; minimum-version checks run locally. |
 | CI | [GitHub Actions CI workflow](https://github.com/ekhodzitsky/unlace/actions/workflows/ci.yml), authorized by the owner on 2026-11-03 and triggered manually. |

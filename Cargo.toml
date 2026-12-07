@@ -1,6 +1,6 @@
 [package]
 name = "unlace"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.89"
 description = "Bounded streaming WebM/Matroska audio demuxing, verified seeking and encoded-block writing in pure Rust."
